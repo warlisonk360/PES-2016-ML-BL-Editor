@@ -4,12 +4,13 @@ Menu desenhado **por cima do jogo** (ImGui via Direct3D 9), aberto com
 **Insert**. Roda dentro do `PES2016.exe` como um **proxy `d3d9.dll`**.
 
 > Estado atual: **Etapa 2** — além de provar a injeção, o menu lê e grava na
-> memória do próprio jogo (cura de lesão e dinheiro da Liga Master), sempre com
-> ação explícita e opção de reverter. Na Master League ficam as opções do elenco
-> e o dinheiro do clube; no Vida Futebolística fica o seu jogador. O terceiro
-> guia, **Comunicações**, tira a espera da mensagem "Estabelecendo
-> comunicações" da abertura (ajuste no `settings.dat`, com reverter). Os saves
-> de carreira não são tocados.
+> memória do próprio jogo (cura de lesão, dinheiro da Liga Master e placar da
+> partida), sempre com ação explícita e opção de reverter. Na Master League
+> ficam as opções do elenco e o dinheiro do clube; no Vida Futebolística fica o
+> seu jogador. O guia **Comunicações** tira a espera da mensagem "Estabelecendo
+> comunicações" da abertura (ajuste no `settings.dat`, com reverter). O guia
+> **Placar** altera o resultado de uma partida em andamento (Amistoso etc.). Os
+> saves de carreira não são tocados.
 
 ## Como funciona
 
@@ -34,10 +35,10 @@ PES2016.exe
 
 ## O que o menu faz
 
-No topo do menu há um seletor com três guias — **Master League**,
-**Vida Futebolística** (Rumo ao Estrelato) e **Comunicações**. Cada modo de
-carreira mostra apenas as opções daquele tipo e guarda seu próprio resultado de
-busca (a busca feita na ML não aparece na aba BL, e vice-versa).
+No topo do menu há um seletor com quatro guias — **Master League**,
+**Vida Futebolística** (Rumo ao Estrelato), **Comunicações** e **Placar**. Cada
+modo de carreira mostra apenas as opções daquele tipo e guarda seu próprio
+resultado de busca (a busca feita na ML não aparece na aba BL, e vice-versa).
 
 | Modo | Seção | Ação |
 |---|---|---|
@@ -48,6 +49,23 @@ busca (a busca feita na ML não aparece na aba BL, e vice-versa).
 | **Comunicações** | **Abertura mais rápida** | **Encurtar a mensagem "Estabelecendo comunicações"** desmarca a porta UDP automática e zera a porta no `settings.dat`; **Voltar à espera normal** reverte para automático/5739 |
 
 O BL não tem dinheiro de clube, então essa seção não aparece nesse modo.
+
+### Placar da partida
+
+A aba **Placar** altera o resultado de um **Amistoso/partida em andamento**
+(não mexe em save). Ela mostra o time da casa e o placar lido da memória; os
+campos **Casa** e **Fora** aceitam o novo resultado e **Enter** (ou **Aplicar
+placar**) grava. **Reverter** volta ao placar de antes do primeiro Aplicar.
+
+O placar real é a **soma de 8 contadores** em `team+0x1E8` (o dword em `+0x1F8`
+não entra). O endereço do time muda a cada partida, então um **inline hook** em
+`0x1b63528` (o mesmo ponto que o trainer do FLiNG patcheia) captura o ponteiro
+do time da casa em tempo real; o time de fora fica em `home+0x24CB0`.
+
+O HUD só redesenha o número com a partida **rodando**. Se o menu for aberto num
+reinício/intervalo, o novo placar aparece assim que o jogo volta a correr. Para
+não apagar um gol natural, o **Reverter** só restaura se a fonte ainda estiver
+exatamente no valor aplicado; se a fonte mudou, ele recusa e avisa na tela.
 
 ### Comunicações: por que a abertura demora
 
@@ -82,6 +100,22 @@ buffers de áudio e de pilha, a busca:
    campo estável da carreira;
 3. antes de gravar, confere se o valor ainda é o mesmo da busca; se mudou (outra
    tela, carregamento), **não grava** e registra no log.
+
+## Próximas alterações (anotado)
+
+Pendências pedidas para o modo **Vida Futebolística (Rumo ao Estrelato)**, todas
+aplicadas **somente ao meu jogador** (os outros jogadores continuam normais):
+
+1. **Stamina infinita** — a energia/fadiga do meu jogador não cai durante a
+   partida.
+2. **Imunidade a lesão** — o meu jogador nunca se lesiona. É diferente do campo
+   `lesao` do registro de 228 bytes já usado pela busca: aquele é o estado salvo;
+   aqui é impedir a lesão de acontecer em partida.
+
+Ainda falta localizar, na memória, o campo de stamina/fadiga em partida e o ponto
+que decide a lesão do jogador controlado. Quando localizados, a ideia é expor
+cada um como um botão com **Aplicar/Reverter**, no mesmo padrão das outras
+seções (ação explícita, valor original guardado e checagem antes de reverter).
 
 ## Compilar
 

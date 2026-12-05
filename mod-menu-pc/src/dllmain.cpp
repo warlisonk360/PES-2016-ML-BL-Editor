@@ -128,7 +128,8 @@ static char g_player_name[32] = "WARLISON";
 static PlayerState g_player[MODO_COUNT] = {};
 static int g_modo = MODO_ML;
 
-// Aba visivel: 0 = Master League, 1 = Vida Futebolistica, 2 = Comunicacoes.
+// Aba visivel: 0 = Master League, 1 = Vida Futebolistica, 2 = Comunicacoes,
+// 3 = Placar.
 static int g_aba = 0;
 static bool g_msg_reiniciar = false;    // aviso: settings.dat so na abertura
 
@@ -194,6 +195,79 @@ static bool safe_write(uintptr_t addr, const void* src, size_t n) {
     if (addr + n > end) return false;
     memcpy((void*)addr, src, n);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Placar da partida (Amistoso etc.)
+// ---------------------------------------------------------------------------
+// O jogo guarda o placar dentro da estrutura do time.  A funcao 0x1b633c0
+// percorre os dois times (esi = 0 e 0x24CB0) e, no loop de 0x1b63520, faz:
+//
+//     mov ecx, [ebp+0xc]      ; T (match data)
+//     call 0x91ec10           ; eax = T + 0x2FB28 (time da casa)
+//     6a 05                   ; push 5
+//     8d 0c 06                ; lea ecx, [esi+eax]
+//     call 0x84bba0           ; le e soma o placar
+//     mov [edi+ebx+0x947], al ; grava o placar exibido no HUD
+//
+// Ou seja, eax = ponteiro do time da casa e esi = 0 (casa) ou 0x24CB0
+// (fora).  O placar e a soma de 8 dwords em team+0x1E8..0x208 (o dword em
+// +0x1F8 nao entra).  O endereco do time muda a cada partida, entao
+// instalamos um inline hook em 0x1b63528 para capturar eax em tempo real.
+// E exatamente o ponto que o trainer do FLiNG patcheia.
+static const uint32_t PES_BASE = 0x00400000;
+static const uint32_t OFF_SCORE_HOOK = 0x001b63528;  // push 5; lea ecx,[esi+eax]
+static const uint32_t OFF_SCORE_RET = 0x001b6352d;   // call 0x84bba0
+static const uint32_t OFF_TEAM_STRIDE = 0x00024CB0;  // distancia casa -> fora
+static const uint32_t OFF_TEAM_SCORE = 0x000001E8;
+static const int SCORE_WORDS = 9;                    // 0x1E8..0x208
+static const int SCORE_SKIP = 4;                     // +0x1F8 nao conta
+
+static volatile uint32_t g_home_team = 0;            // eax capturado pelo hook
+static volatile uint32_t g_scoreboard = 0;           // edi capturado pelo hook
+static bool g_score_hook_ok = false;
+static uint32_t g_score_saved_base = 0;
+static int32_t g_score_orig_home[SCORE_WORDS] = {};
+static int32_t g_score_orig_away[SCORE_WORDS] = {};
+static bool g_score_saved = false;
+static int g_score_applied_home = -1;   // ultimo valor aplicado (para reverter com seguranca)
+static int g_score_applied_away = -1;
+static bool g_score_revert_recusado = false;
+static int g_score_home = 0;
+static int g_score_away = 0;
+static uint32_t g_score_last_base = 0;
+static char g_score_home_buf[8] = "0";
+static char g_score_away_buf[8] = "0";
+
+static void score_sync_bufs(int home, int away) {
+    snprintf(g_score_home_buf, sizeof(g_score_home_buf), "%d", home);
+    snprintf(g_score_away_buf, sizeof(g_score_away_buf), "%d", away);
+}
+
+static int score_total(const int32_t* w) {
+    int s = 0;
+    for (int i = 0; i < SCORE_WORDS; ++i)
+        if (i != SCORE_SKIP) s += w[i];
+    return s;
+}
+
+static bool score_read_team(uint32_t base, int32_t* out, int* total) {
+    if (!base || !out) return false;
+    uintptr_t addr = (uintptr_t)base + OFF_TEAM_SCORE;
+    if (!safe_read(addr, out, SCORE_WORDS * sizeof(int32_t))) return false;
+    if (total) *total = score_total(out);
+    return true;
+}
+
+static bool score_write_team(uint32_t base, int value) {
+    if (!base) return false;
+    uintptr_t addr = (uintptr_t)base + OFF_TEAM_SCORE;
+    int32_t w[SCORE_WORDS];
+    if (!safe_read(addr, w, sizeof(w))) return false;
+    for (int i = 0; i < SCORE_WORDS; ++i)
+        if (i != SCORE_SKIP) w[i] = 0;
+    w[0] = value;
+    return safe_write(addr, w, sizeof(w));
 }
 
 // Procura "needle" nas regioes legiveis do processo.  Pula o proprio modulo
@@ -589,6 +663,14 @@ static HRESULT STDMETHODCALLTYPE hook_CreateDeviceEx(
 // ---------------------------------------------------------------------------
 // Cada modo guarda seu proprio resultado de busca (g_player[g_modo]); so as
 // opcoes daquele tipo de carreira aparecem na tela.
+//
+// TODO (futuras alteracoes, somente no modo Vida Futebolistica / BL):
+//   1) Stamina infinita para o MEU jogador (energia/fadiga nao cai em partida).
+//   2) Imunidade a lesao para o MEU jogador: ele nunca se lesiona; os demais
+//      jogadores continuam normais. Nao confundir com o campo "lesao" do
+//      registro de 228 bytes ja usado pela busca (aquele e o estado salvo).
+//   Pendente: localizar o campo de stamina/fadiga em partida e o ponto que
+//   decide a lesao do jogador controlado, para expor botoes com reverter.
 
 // Painel do jogador: busca o registro pelo nome e oferece lesao.
 // Usado pelos dois modos (no BL e o seu jogador; no ML, um jogador do elenco).
@@ -1024,6 +1106,85 @@ static void install_input_hooks() {
     }
 }
 
+// Inline hook em 0x1b63528: captura eax (time da casa) a cada update do
+// placar.  O loop roda duas vezes (esi=0 casa, esi=0x24CB0 fora) e sempre
+// com eax = T+0x2FB28, entao basta guardar eax.
+static void install_score_hook() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (g_safe_mode) {
+        logmsg("placar: MODO SEGURO, hook nao instalado");
+        return;
+    }
+    HMODULE exe = GetModuleHandleA(nullptr);
+    if (!exe) {
+        logmsg("placar: GetModuleHandle(NULL) falhou");
+        return;
+    }
+    uintptr_t base = (uintptr_t)exe;
+    uintptr_t hook_addr = base + (OFF_SCORE_HOOK - PES_BASE);
+    uintptr_t ret_addr = base + (OFF_SCORE_RET - PES_BASE);
+
+    // Confere os bytes originais (6A 05 8D 0C 06) antes de patchar.
+    static const uint8_t esperado[5] = {0x6A, 0x05, 0x8D, 0x0C, 0x06};
+    if (memcmp((const void*)hook_addr, esperado, 5) != 0) {
+        logmsg("placar: bytes inesperados em %p (hook NAO instalado)",
+               (void*)hook_addr);
+        return;
+    }
+
+    // A cave precisa ficar a menos de 2 GB do jogo para o jmp rel32.
+    uint8_t* cave = nullptr;
+    for (uintptr_t hint = 0x20000000; hint <= 0x50000000 && !cave;
+         hint += 0x01000000) {
+        cave = (uint8_t*)VirtualAlloc((void*)hint, 64,
+                                      MEM_COMMIT | MEM_RESERVE,
+                                      PAGE_EXECUTE_READWRITE);
+    }
+    if (!cave)
+        cave = (uint8_t*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE,
+                                      PAGE_EXECUTE_READWRITE);
+    if (!cave) {
+        logmsg("placar: VirtualAlloc falhou");
+        return;
+    }
+    // mov dword ptr [g_home_team], eax
+    cave[0] = 0xA3;
+    *(uint32_t*)(cave + 1) = (uint32_t)(uintptr_t)&g_home_team;
+    // mov dword ptr [g_scoreboard], edi
+    cave[5] = 0x89;
+    cave[6] = 0x3D;
+    *(uint32_t*)(cave + 7) = (uint32_t)(uintptr_t)&g_scoreboard;
+    // push 5
+    cave[11] = 0x6A;
+    cave[12] = 0x05;
+    // lea ecx, [esi+eax]
+    cave[13] = 0x8D;
+    cave[14] = 0x0C;
+    cave[15] = 0x06;
+    // jmp ret_addr (call 0x84bba0)
+    cave[16] = 0xE9;
+    int32_t back = (int32_t)(ret_addr - ((uintptr_t)cave + 21));
+    memcpy(cave + 17, &back, 4);
+
+    DWORD old = 0;
+    if (!VirtualProtect((void*)hook_addr, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        logmsg("placar: VirtualProtect falhou em %p", (void*)hook_addr);
+        return;
+    }
+    uint8_t patch[5];
+    patch[0] = 0xE9;
+    int32_t rel = (int32_t)((uintptr_t)cave - (hook_addr + 5));
+    memcpy(patch + 1, &rel, 4);
+    memcpy((void*)hook_addr, patch, 5);
+    VirtualProtect((void*)hook_addr, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void*)hook_addr, 5);
+    g_score_hook_ok = true;
+    logmsg("placar: hook instalado em %p (cave=%p, home=%p, hud=%p)",
+           (void*)hook_addr, (void*)cave, (void*)&g_home_team,
+           (void*)&g_scoreboard);
+}
 
 // Subclasse da janela: sem isto o ImGui nao recebe mouse/teclado.
 static WNDPROC g_orig_wndproc = nullptr;
@@ -1092,6 +1253,113 @@ static void init_imgui(IDirect3DDevice9* dev, HWND hwnd) {
     logmsg("ImGui inicializado (hwnd=%p dev=%p)", (void*)hwnd, (void*)dev);
 }
 
+static void ui_score_section() {
+    ImGui::TextUnformatted("Placar da partida (tempo real)");
+    ImGui::Spacing();
+    uint32_t base = g_home_team;
+    if (!base) {
+        ImGui::TextDisabled("Aguardando uma partida...");
+        ImGui::TextDisabled(
+            "Abra um Amistoso/partida para o hook capturar o placar.");
+        return;
+    }
+    uint32_t home_base = base;
+    uint32_t away_base = base + OFF_TEAM_STRIDE;
+    int32_t hw[SCORE_WORDS], aw[SCORE_WORDS];
+    int home = 0, away = 0;
+    bool okh = score_read_team(home_base, hw, &home);
+    bool oka = score_read_team(away_base, aw, &away);
+    if (!okh || !oka) {
+        ImGui::TextDisabled("Nao consegui ler o placar (time=%08X).", base);
+        return;
+    }
+    ImGui::Text("Time da casa: %08X", base);
+    ImGui::Text("Placar atual (fonte): %d - %d", home, away);
+    if (g_scoreboard)
+        ImGui::TextDisabled("HUD capturado: objeto=%08X", (uint32_t)g_scoreboard);
+    if (g_score_last_base != base) {
+        g_score_last_base = base;
+        g_score_home = home;
+        g_score_away = away;
+        score_sync_bufs(home, away);
+        g_score_saved = false;
+        g_score_applied_home = -1;
+        g_score_applied_away = -1;
+        g_score_revert_recusado = false;
+        logmsg("placar: nova partida time=%08X (%d-%d)", base, home, away);
+    }
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Novo placar (digite e tecle Enter):");
+    bool aplicar_agora = false;
+    ImGui::SetNextItemWidth(80);
+    if (ImGui::InputText("Casa", g_score_home_buf, sizeof(g_score_home_buf),
+                         ImGuiInputTextFlags_CharsDecimal |
+                             ImGuiInputTextFlags_EnterReturnsTrue))
+        aplicar_agora = true;
+    g_score_home = atoi(g_score_home_buf);
+    if (g_score_home < 0) g_score_home = 0;
+    if (g_score_home > 99) g_score_home = 99;
+    ImGui::SetNextItemWidth(80);
+    if (ImGui::InputText("Fora", g_score_away_buf, sizeof(g_score_away_buf),
+                         ImGuiInputTextFlags_CharsDecimal |
+                             ImGuiInputTextFlags_EnterReturnsTrue))
+        aplicar_agora = true;
+    g_score_away = atoi(g_score_away_buf);
+    if (g_score_away < 0) g_score_away = 0;
+    if (g_score_away > 99) g_score_away = 99;
+    if (ImGui::Button("Aplicar placar") || aplicar_agora) {
+        if (!g_score_saved || g_score_saved_base != base) {
+            score_read_team(home_base, g_score_orig_home, nullptr);
+            score_read_team(away_base, g_score_orig_away, nullptr);
+            g_score_saved = true;
+            g_score_saved_base = base;
+        }
+        bool a = score_write_team(home_base, g_score_home);
+        bool b = score_write_team(away_base, g_score_away);
+        g_score_applied_home = g_score_home;
+        g_score_applied_away = g_score_away;
+        g_score_revert_recusado = false;
+        logmsg("placar: aplicar %d-%d em time=%08X (home=%d away=%d)",
+               g_score_home, g_score_away, base, a, b);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reverter")) {
+        if (!g_score_saved || g_score_saved_base != base) {
+            g_score_revert_recusado = false;
+        } else if (g_score_applied_home < 0 ||
+                   home != g_score_applied_home ||
+                   away != g_score_applied_away) {
+            // A fonte mudou desde o Aplicar (gol natural): nao sobrescrever.
+            g_score_revert_recusado = true;
+            logmsg("placar: reverter ignorado (fonte %d-%d != aplicado %d-%d)",
+                   home, away, g_score_applied_home, g_score_applied_away);
+        } else {
+            bool a = safe_write((uintptr_t)home_base + OFF_TEAM_SCORE,
+                                g_score_orig_home, sizeof(g_score_orig_home));
+            bool b = safe_write((uintptr_t)away_base + OFF_TEAM_SCORE,
+                                g_score_orig_away, sizeof(g_score_orig_away));
+            g_score_applied_home = -1;
+            g_score_applied_away = -1;
+            g_score_revert_recusado = false;
+            logmsg("placar: reverter em time=%08X (home=%d away=%d)", base, a, b);
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Atualizar")) {
+        g_score_home = home;
+        g_score_away = away;
+        score_sync_bufs(home, away);
+    }
+    if (g_score_revert_recusado)
+        ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f),
+                           "Placar mudou desde o Aplicar; Reverter ignorado "
+                           "para nao apagar gol natural.");
+    ImGui::Spacing();
+    ImGui::TextDisabled(
+        "O placar e a soma de 8 contadores em team+0x1E8. "
+        "Aplicar zera os contadores e grava o total.");
+}
+
 static HRESULT STDMETHODCALLTYPE hook_EndScene(IDirect3DDevice9* dev) {
     static bool antes = false;
     bool agora = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
@@ -1136,7 +1404,10 @@ static HRESULT STDMETHODCALLTYPE hook_EndScene(IDirect3DDevice9* dev) {
         ImGui::SameLine();
         if (ImGui::Selectable("Comunicacoes", g_aba == 2, 0, ImVec2(140, 0)))
             g_aba = 2;
-        if (g_aba != 2) {
+        ImGui::SameLine();
+        if (ImGui::Selectable("Placar", g_aba == 3, 0, ImVec2(100, 0)))
+            g_aba = 3;
+        if (g_aba < 2) {
             ImGui::SameLine();
             ImGui::TextDisabled(g_aba == 0 ? "(Liga Master)"
                                            : "(Rumo ao Estrelato)");
@@ -1154,8 +1425,10 @@ static HRESULT STDMETHODCALLTYPE hook_EndScene(IDirect3DDevice9* dev) {
                 "No Vida Futebolistica nao existe dinheiro de clube:");
             ImGui::TextDisabled(
                 "use as opcoes do jogador acima.");
-        } else {
+        } else if (g_aba == 2) {
             ui_comunicacoes_section();
+        } else {
+            ui_score_section();
         }
 
         ImGui::Separator();
@@ -1301,6 +1574,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             logmsg("MODO SEGURO: hooks de Direct3D e entrada nao instalados");
         } else {
             install_input_hooks();
+            install_score_hook();
         }
     }
     return TRUE;
